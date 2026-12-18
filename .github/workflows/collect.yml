@@ -18,18 +18,28 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Code holen
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Daten-Branch holen (oder neu anlegen)
         run: |
           git config --global user.name  "gym-monitor-bot"
           git config --global user.email "gym-monitor-bot@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
-            git clone --depth 1 --branch data "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" store
-          else
-            mkdir store && cd store && git init -b data
-            git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          fi
+          URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          # Bis zu 5 Versuche, falls GitHub kurz nicht erreichbar ist.
+          # ls-remote: 0 = Branch existiert, 2 = Branch fehlt (erster Lauf), sonst = Verbindungsproblem.
+          for i in 1 2 3 4 5; do
+            rc=0; git ls-remote --exit-code --heads "$URL" data >/dev/null 2>&1 || rc=$?
+            if [ "$rc" = 0 ]; then
+              git clone -q --depth 1 --branch data "$URL" store && exit 0
+              rm -rf store
+            elif [ "$rc" = 2 ]; then
+              mkdir store && cd store && git init -q -b data && git remote add origin "$URL" && exit 0
+            fi
+            echo "::warning::GitHub nicht erreichbar (Versuch $i/5), neuer Versuch in $((i * 5)) s …"
+            sleep $((i * 5))
+          done
+          echo "::error::Daten-Branch konnte nach 5 Versuchen nicht geholt werden."
+          exit 1
 
       - name: Auslastung abrufen
         env:
@@ -52,8 +62,11 @@ jobs:
           cd store
           git add data
           git commit -q -m "Messwert $(date -u +%FT%TZ)" || exit 0
-          for i in 1 2 3; do
+          for i in 1 2 3 4 5; do
             git push -q origin data && exit 0
+            echo "::warning::Speichern fehlgeschlagen (Versuch $i/5), neuer Versuch …"
+            sleep $((i * 3))
             git pull -q --rebase origin data || true
           done
+          echo "::error::Messwert konnte nach 5 Versuchen nicht gespeichert werden."
           exit 1

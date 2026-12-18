@@ -37,11 +37,14 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 TIMEOUT = 30
+RETRY_WAIT = (5, 15)          # Wartezeiten zwischen den Versuchen (Sekunden) -> 3 Versuche
+TRANSIENT_CODES = {429, 500, 502, 503, 504}
 UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile"
 
 AUTO_KEYS = ("percentage", "percent", "utilization", "utilisation", "auslastung",
@@ -59,12 +62,34 @@ def http(url, method="GET", headers=None, body=None):
     if data and not any(k.lower() == "content-type" for k in h):
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=h, method=method)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        raw = r.read().decode("utf-8", errors="replace")
+    for attempt in range(len(RETRY_WAIT) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                raw = r.read().decode("utf-8", errors="replace")
+            break
+        except Exception as e:  # noqa: BLE001
+            if not is_transient(e) or attempt == len(RETRY_WAIT):
+                raise
+            wait = RETRY_WAIT[attempt]
+            print(f"Voruebergehender Fehler ({describe(e)}), neuer Versuch in {wait} s …")
+            time.sleep(wait)
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw  # z.B. reiner Text "42"
+
+
+def is_transient(e):
+    """Kurze Stoerungen (Server ueberlastet, Netz weg), bei denen ein neuer Versuch sinnvoll ist."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in TRANSIENT_CODES
+    return isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def describe(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    return f"{type(e).__name__}: {getattr(e, 'reason', e)}"
 
 
 def get_path(obj, path):
@@ -221,15 +246,20 @@ def main():
         extra = f"  ({count} von {mx} Personen)" if count is not None else ""
         print(f"{now.isoformat()}  Auslastung: {percent} %{extra}")
         append(now, percent, count, mx)
-    except urllib.error.HTTPError as e:
-        print(f"HTTP-Fehler {e.code}: {e.read()[:300]!r}", file=sys.stderr)
-        if e.code in (401, 403):
-            print("-> Token abgelaufen? Neues Token eintragen oder LOGIN_* einrichten.", file=sys.stderr)
-        sys.exit(1)
     except SystemExit:
         raise
     except Exception as e:  # noqa: BLE001
-        print(f"Fehler: {e}", file=sys.stderr)
+        if is_transient(e):
+            # fit+-Server oder Netz kurz gestoert: Messung auslassen, Lauf nicht als Fehler werten.
+            print(f"::warning::fit+-Server nach {len(RETRY_WAIT) + 1} Versuchen nicht erreichbar "
+                  f"({describe(e)}) – diese Messung wird uebersprungen.")
+            return
+        if isinstance(e, urllib.error.HTTPError):
+            print(f"HTTP-Fehler {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+            if e.code in (401, 403):
+                print("-> Token abgelaufen? Neues Token eintragen oder LOGIN_* einrichten.", file=sys.stderr)
+        else:
+            print(f"Fehler: {e}", file=sys.stderr)
         sys.exit(1)
 
 
